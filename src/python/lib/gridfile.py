@@ -14,13 +14,18 @@ import re
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO, NamedTuple, cast
 
 from lib.endian_io import EndianCodec
 
 _MISSING_FIXED_SHORT = 0x7FFF
 _MAX_SHORT_MAGNITUDE = 0x7FFF
 _MAX_LONG_MAGNITUDE = 0x7FFFFFFF
+
+# A node with no data is ignored by interpolation if its weight is no more than this, in units of one cell. A point
+# computed to be on a node can carry a weight of about 1e-14 on a neighbour through rounding. The C++ interpolation
+# treats a weight of this size as zero.
+_MIN_NODE_WEIGHT = 1e-8
 
 _REQUIRED_ASCII_HEADERS = (
     "FORMAT",
@@ -219,6 +224,17 @@ def _format_ascii_value(value: float) -> str:
     return str(int(value)) if value == int(value) else str(value)
 
 
+def _axis_nodes(node_coordinate: float, node_count: int, wraps: bool) -> tuple[tuple[int, float], tuple[int, float]]:
+    """Returns the two (node index, weight) pairs that bracket a point along one axis of `node_count` nodes.
+    `node_coordinate` is the point's distance from the first node measured in nodes, so 0.0 is the first node,
+    1.0 the second and 2.5 halfway between the third and fourth. The weights are `1 - upper_weight` for the
+    lower node and `upper_weight` for the upper. A point on the last node uses the last pair of nodes, giving
+    weights 0 and 1, so the edge needs no special case. On a wrapping axis the node after the last is the first."""
+    lower_node = int(node_coordinate) if wraps else min(int(node_coordinate), node_count - 2)
+    upper_weight = node_coordinate - lower_node
+    return (lower_node % node_count, 1.0 - upper_weight), ((lower_node + 1) % node_count, upper_weight)
+
+
 class Resolution(Enum):
     """A non-numeric resolution request: use the value the source file itself specifies,
     or calculate one (AUTO) from the data being written."""
@@ -239,6 +255,14 @@ class WriteOptions:
     vres: float | Resolution = Resolution.AS_SPECIFIED
     real: bool = False
     header_only: bool = False
+
+
+class GridLimitError(ValueError):
+    """A point passed to `GridFile.calc_linear` lies outside the grid's limits."""
+
+
+class GridNodeError(ValueError):
+    """A point passed to `GridFile.calc_linear` needs a grid node that holds no data."""
 
 
 class GridFile:  # pylint: disable=too-many-instance-attributes
@@ -419,6 +443,76 @@ class GridFile:  # pylint: disable=too-many-instance-attributes
         self.ngridx, self.ngridy = ngridx, ngridy
         self.latlon = latlon
         self.is_global = latlon and abs(ngridx * xres - 360) < 0.001
+
+    # -- interpolation --
+
+    def calc_linear(self, x: float, y: float) -> tuple[float, ...]:
+        """Returns the bilinearly interpolated grid values at (`x`, `y`), one per `dimension`, scaled by `vres`.
+
+        `x` and `y` are in the grid's own coordinate system, named by `crdsys_code`, and no datum or projection
+        conversion is done. Check `latlon` first:
+
+        - If `latlon` is true, `x` is longitude and `y` is latitude, in decimal degrees. Longitude may be given in
+          any convention, because it is wrapped into the grid's own range, so -176.5 and 183.5 are the same point.
+        - Otherwise `x` and `y` are in the grid's own units and are used as passed.
+
+        The limits (`xmin`, `xmax`, `ymin`, `ymax`) are inclusive on all four sides and nothing is extrapolated.
+        Only nodes with a non-zero weight are read, so a point on a grid line needs only the nodes on that line. A
+        node with no data is also ignored if its weight is tiny (no more than 1e-8 of a cell), so a point computed
+        to be on a node does not fail because rounding gave a neighbouring hole a weight of about 1e-14.
+
+        Raises `GridLimitError` if the point is outside the grid, and `GridNodeError` if a node with weight holds no
+        data.
+
+        Example, using the NZGD2000 geoid grid `nzgeoid2016.grd`, whose value is the geoid height above the ellipsoid:
+
+            geoid_height = grid.calc_linear(longitude, latitude)[0]
+            nzvd2016_height = ellipsoidal_height - geoid_height
+            ellipsoidal_height = nzvd2016_height + geoid_height
+        """
+        x_node, y_node = self._node_coordinates(x, y)
+        columns = _axis_nodes(x_node, self.ngridx, self.is_global)
+        # The nodes to read as (row, column, weight), in order of increasing row index and, within a row, increasing
+        # column index. Index 0 is at ymin and xmin. Nodes with no weight are left out, so there are 4 for a point
+        # inside a cell, 2 for a point on a grid line (a row *or* a column) and 1 for a point exactly on a node.
+        nodes = [
+            (row, column, row_weight * column_weight)
+            for row, row_weight in _axis_nodes(y_node, self.ngridy, False)
+            if row_weight > 0.0
+            for column, column_weight in columns
+            if column_weight > 0.0
+        ]
+        totals = [0.0] * self.dimension
+        for row, column, weight in nodes:
+            values = self._node_values(row, column)
+            if values is None:
+                if weight > _MIN_NODE_WEIGHT:
+                    raise GridNodeError(f"{self.filename}: grid node at column {column}, row {row} holds no data")
+                continue
+            for dim, value in enumerate(values):
+                totals[dim] += weight * value
+        return tuple(total * self.vres for total in totals)
+
+    def _node_coordinates(self, x: float, y: float) -> tuple[float, float]:
+        """Returns (`x`, `y`) measured in nodes from the first node of each axis, so 1.0 is one cell. On a lat/lon
+        grid a longitude outside [`xmin`, `xmax`] is first wrapped into [`xmin`, `xmin` + 360); one already inside
+        is left alone, because wrapping can move it by a rounding error. Raises `GridLimitError` if the point is
+        outside the limits given in the file."""
+        in_range = self.xmin <= x <= self.xmax
+        wrapped_x = self.xmin + (x - self.xmin) % 360.0 if self.latlon and not in_range else x
+        inside_x = self.is_global or self.xmin <= wrapped_x <= self.xmax
+        if not (math.isfinite(x) and math.isfinite(y) and inside_x and self.ymin <= y <= self.ymax):
+            raise GridLimitError(
+                f"{self.filename}: point ({x}, {y}) is outside the grid limits "
+                f"x {self.xmin} to {self.xmax}, y {self.ymin} to {self.ymax}"
+            )
+        return (wrapped_x - self.xmin) / self.xres, (y - self.ymin) / self.yres
+
+    def _node_values(self, row: int, column: int) -> list[float] | None:
+        """Returns the `dimension` values stored at a node, or `None` if any is missing."""
+        start = column * self.dimension
+        values = self._get_row(row)[start : start + self.dimension]
+        return None if None in values else cast("list[float]", values)
 
     # -- row data (dispatches on the source file's row encoding; used both for inspection and by write_to_file) --
 
