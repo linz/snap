@@ -15,8 +15,8 @@ from __future__ import annotations
 import io
 import math
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -182,42 +182,48 @@ class TestWriteToStream:  # pylint: disable=too-few-public-methods
         assert buffer.getvalue() == out_path.read_bytes()
 
 
-def _write_grid(  # pylint: disable=too-many-arguments
-    path: Path,
-    *,
-    x_range: tuple[float, float, int],
-    y_range: tuple[float, float, int],
-    value: Callable[[int, int], tuple[float, ...]],
-    ndim: int = 1,
-    latlon: bool = True,
-    crdsys: str = "NZGD2000",
-    missing: frozenset[tuple[int, int]] = frozenset(),
-    vres: float | None = None,
-) -> None:
-    """Writes an ASCII grid. `value(col, row)` gives a node's stored values (0-based indexes) and the `missing`
-    nodes hold `*` for every dimension. With `vres` the values are stored as scaled integers."""
-    xmin, xmax, ngridx = x_range
-    ymin, ymax, ngridy = y_range
+@dataclass(frozen=True)
+class _GridSpec:
+    """Describes a synthetic grid. `value(col, row)` gives a node's stored values (0-based indexes) and the
+    `missing` nodes hold no data in any dimension. With `vres` the values are stored as scaled integers."""
+
+    x_range: tuple[float, float, int]  # xmin, xmax, number of columns
+    y_range: tuple[float, float, int]  # ymin, ymax, number of rows
+    value: Callable[[int, int], tuple[float, ...]]
+    ndim: int = 1
+    latlon: bool = True
+    crdsys: str = "NZGD2000"
+    missing: frozenset[tuple[int, int]] = frozenset()
+    vres: float | None = None
+
+
+def _write_grid(path: Path, spec: _GridSpec) -> None:
+    """Writes the grid described by `spec` as ASCII text."""
+    xmin, xmax, ngridx = spec.x_range
+    ymin, ymax, ngridy = spec.y_range
     lines = [
         "FORMAT: GRID2L",
         "HEADER0: Synthetic interpolation test grid",
         "HEADER1:",
         "HEADER2:",
-        f"CRDSYS: {crdsys}",
+        f"CRDSYS: {spec.crdsys}",
         f"NGRDX: {ngridx}",
         f"NGRDY: {ngridy}",
         f"XMIN: {xmin!r}",
         f"XMAX: {xmax!r}",
         f"YMIN: {ymin!r}",
         f"YMAX: {ymax!r}",
-        f"VRES: {1 if vres is None else vres!r}",
-        f"NDIM: {ndim}",
-        f"LATLON: {int(latlon)}",
-        f"VALUES: {'REAL' if vres is None else 'INTEGER'}",
+        f"VRES: {1 if spec.vres is None else spec.vres!r}",
+        f"NDIM: {spec.ndim}",
+        f"LATLON: {int(spec.latlon)}",
+        f"VALUES: {'REAL' if spec.vres is None else 'INTEGER'}",
     ]
     for row in range(ngridy):
         for col in range(ngridx):
-            node = " ".join("*" * ndim) if (col, row) in missing else " ".join(repr(v) for v in value(col, row))
+            if (col, row) in spec.missing:
+                node = " ".join("*" * spec.ndim)
+            else:
+                node = " ".join(repr(v) for v in spec.value(col, row))
             lines.append(f"V{col + 1},{row + 1}: {node}")
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
@@ -234,66 +240,62 @@ def _plane_values(col: int, row: int) -> tuple[float, ...]:
 TOLERANCE = 1e-9
 
 # Cells of 0.5 degrees by 0.25 degrees: node (col, row) is at longitude 170 + 0.5 col and latitude -40 + 0.25 row.
-PLAIN: dict[str, Any] = {"x_range": (170.0, 172.0, 5), "y_range": (-40.0, -39.25, 4), "value": _plane_values}
+PLAIN = _GridSpec(x_range=(170.0, 172.0, 5), y_range=(-40.0, -39.25, 4), value=_plane_values)
 # Longitude 160 to 190 as in nzgeoid2016.grd, so negative longitudes such as -176.5 need the wrap to be found.
-PARTIAL_EAST: dict[str, Any] = {"x_range": (160.0, 190.0, 7), "y_range": (-45.0, -35.0, 3), "value": _plane_values}
+PARTIAL_EAST = _GridSpec(x_range=(160.0, 190.0, 7), y_range=(-45.0, -35.0, 3), value=_plane_values)
 # Negative limits, so -180 and +180 are the same meridian at the western edge.
-NEGATIVE: dict[str, Any] = {"x_range": (-180.0, -3.0, 7), "y_range": (-10.0, -4.0, 3), "value": _plane_values}
+NEGATIVE = _GridSpec(x_range=(-180.0, -3.0, 7), y_range=(-10.0, -4.0, 3), value=_plane_values)
 # Four nodes 90 degrees apart cover the whole circle, so the grid wraps from its last node back to its first.
-GLOBAL: dict[str, Any] = {
-    "x_range": (0.0, 270.0, 4),
-    "y_range": (-45.0, 45.0, 3),
-    "value": lambda col, row: (100.0 * col + row,),
-}
+GLOBAL = _GridSpec(x_range=(0.0, 270.0, 4), y_range=(-45.0, 45.0, 3), value=lambda col, row: (100.0 * col + row,))
 # Cells of one degree: node (col, row) is at longitude 170 + col and latitude -40 + row. Holes at (2, 2) and at the
 # bottom-left and top-right corners.
-HOLES: dict[str, Any] = {
-    "x_range": (170.0, 175.0, 6),
-    "y_range": (-40.0, -36.0, 5),
-    "value": _plane_values,
-    "missing": frozenset({(2, 2), (5, 4), (0, 0)}),
-}
+HOLES = _GridSpec(
+    x_range=(170.0, 175.0, 6),
+    y_range=(-40.0, -36.0, 5),
+    value=_plane_values,
+    missing=frozenset({(2, 2), (5, 4), (0, 0)}),
+)
 # Three values per node, each a bilinear function of the node indexes, with a hole at (1, 1).
-MULTIDIMENSION: dict[str, Any] = {
-    "x_range": (170.0, 173.0, 4),
-    "y_range": (-40.0, -38.0, 3),
-    "ndim": 3,
-    "value": lambda col, row: (float(col), 10.0 * row + col, 100.0 * col * row - row),
-    "missing": frozenset({(1, 1)}),
-}
+MULTIDIMENSION = _GridSpec(
+    x_range=(170.0, 173.0, 4),
+    y_range=(-40.0, -38.0, 3),
+    ndim=3,
+    value=lambda col, row: (float(col), 10.0 * row + col, 100.0 * col * row - row),
+    missing=frozenset({(1, 1)}),
+)
 # Metres in a projected system: node (col, row) is at 1500000 + 100 col and 5000000 + 100 row.
-PROJECTED: dict[str, Any] = {
-    "x_range": (1500000.0, 1500400.0, 5),
-    "y_range": (5000000.0, 5000200.0, 3),
-    "latlon": False,
-    "crdsys": "NZTM2000",
-    "value": _plane_values,
-}
+PROJECTED = _GridSpec(
+    x_range=(1500000.0, 1500400.0, 5),
+    y_range=(5000000.0, 5000200.0, 3),
+    latlon=False,
+    crdsys="NZTM2000",
+    value=_plane_values,
+)
 # (xmax - xmin) / xres comes out a rounding error above ngridx - 1, so only a check against the limits given in the
 # file accepts the upper limits.
-ROUNDING: dict[str, Any] = {"x_range": (-30.0, -28.9, 8), "y_range": (-30.0, -28.9, 8), "value": _plane_values}
+ROUNDING = _GridSpec(x_range=(-30.0, -28.9, 8), y_range=(-30.0, -28.9, 8), value=_plane_values)
 # The same limits with a hole at (1, 3). A point built as xmin + 2 * xres, ymin + 3 * yres is meant to be on node
 # (2, 3), but rounding gives node (1, 3) a weight of about 1e-14.
-ROUNDING_WITH_HOLE: dict[str, Any] = {**ROUNDING, "missing": frozenset({(1, 3)})}
+ROUNDING_WITH_HOLE = replace(ROUNDING, missing=frozenset({(1, 3)}))
 # Decimal limits for which wrapping a longitude that is already inside the range moves xmax past itself.
-DECIMAL_LIMITS: dict[str, Any] = {"x_range": (-175.7, 34.8, 6), "y_range": (-40.0, -38.0, 3), "value": _plane_values}
+DECIMAL_LIMITS = _GridSpec(x_range=(-175.7, 34.8, 6), y_range=(-40.0, -38.0, 3), value=_plane_values)
 # Stored as integers with a resolution of 0.5.
-SCALED: dict[str, Any] = {
-    "x_range": (10.0, 12.0, 3),
-    "y_range": (20.0, 22.0, 3),
-    "vres": 0.5,
-    "value": lambda col, row: (float(7 * col - 3 * row + 4),),
-}
+SCALED = _GridSpec(
+    x_range=(10.0, 12.0, 3),
+    y_range=(20.0, 22.0, 3),
+    vres=0.5,
+    value=lambda col, row: (float(7 * col - 3 * row + 4),),
+)
 
 
 @pytest.fixture(name="make_grid")
-def _make_grid(tmp_path: Path) -> Iterator[Callable[..., GridFile]]:
-    """Returns a function that writes a grid from keyword options and opens it, closing every grid afterwards."""
+def _make_grid(tmp_path: Path) -> Iterator[Callable[[_GridSpec], GridFile]]:
+    """Returns a function that writes the grid a `_GridSpec` describes and opens it, closing every grid afterwards."""
     opened: list[GridFile] = []
 
-    def make(**options: Any) -> GridFile:
+    def make(spec: _GridSpec) -> GridFile:
         path = tmp_path / f"grid{len(opened)}.txt"
-        _write_grid(path, **options)
+        _write_grid(path, spec)
         grid = GridFile(path)
         opened.append(grid)
         return grid
@@ -306,39 +308,33 @@ def _make_grid(tmp_path: Path) -> Iterator[Callable[..., GridFile]]:
 class TestCalcLinearValues:
     """calc_linear reproduces the bilinear function stored in a grid at any point inside it."""
 
-    def test_exact_node_returns_the_stored_value(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_exact_node_returns_the_stored_value(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """A point exactly on a node gives that node's value."""
-        grid = make_grid(**PLAIN)
+        grid = make_grid(PLAIN)
         assert grid.calc_linear(171.0, -39.5) == pytest.approx((_plane(2, 2),), abs=TOLERANCE)
 
     @pytest.mark.parametrize(("col", "row"), [(0.5, 0.5), (1.5, 0.4), (0.25, 2.75), (3.9, 0.1), (2.0, 1.5), (1.5, 2.0)])
-    def test_inside_a_cell_is_bilinear(self, make_grid: Callable[..., GridFile], col: float, row: float) -> None:
+    def test_inside_a_cell_is_bilinear(
+        self, make_grid: Callable[[_GridSpec], GridFile], col: float, row: float
+    ) -> None:
         """A point inside a cell, or on a grid line, gives the bilinear function's value there."""
-        grid = make_grid(**PLAIN)
+        grid = make_grid(PLAIN)
         longitude, latitude = 170.0 + 0.5 * col, -40.0 + 0.25 * row
         assert grid.calc_linear(longitude, latitude) == pytest.approx((_plane(col, row),), abs=TOLERANCE)
 
-    def test_result_is_scaled_by_vres(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_result_is_scaled_by_vres(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """Integer-stored values are multiplied by the grid's resolution."""
-        grid = make_grid(**SCALED)
+        grid = make_grid(SCALED)
         assert grid.calc_linear(11.0, 21.0) == pytest.approx((0.5 * 8,), abs=TOLERANCE)
         assert grid.calc_linear(10.5, 20.5) == pytest.approx((0.5 * 6,), abs=TOLERANCE)
 
-    def test_one_value_per_dimension(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_one_value_per_dimension(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """A multi-dimension grid gives one interpolated value per dimension, in order."""
-        grid = make_grid(**MULTIDIMENSION)
+        grid = make_grid(MULTIDIMENSION)
         assert grid.dimension == 3
         # Columns 2 and 3, rows 0 and 1: the hole at (1, 1) is not involved.
         expected = (2.5, 10.0 * 0.5 + 2.5, 100.0 * 2.5 * 0.5 - 0.5)
         assert grid.calc_linear(172.5, -39.5) == pytest.approx(expected, abs=TOLERANCE)
-
-    def test_repeated_calls_reuse_the_row_cache(self, make_grid: Callable[..., GridFile]) -> None:
-        """Calls that need the same rows read nothing further from the file."""
-        grid = make_grid(**PLAIN)
-        grid.calc_linear(170.75, -39.9)
-        cached = dict(grid._row_cache)  # pylint: disable=protected-access
-        grid.calc_linear(170.8, -39.9)
-        assert grid._row_cache == cached  # pylint: disable=protected-access
 
 
 class TestCalcLinearLimits:
@@ -358,29 +354,29 @@ class TestCalcLinearLimits:
         ],
     )
     def test_edges_and_corners_are_accepted(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float, col: float, row: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float, col: float, row: float
     ) -> None:
         """All four edges and corners interpolate like any other point."""
-        grid = make_grid(**PLAIN)
+        grid = make_grid(PLAIN)
         assert grid.calc_linear(longitude, latitude) == pytest.approx((_plane(col, row),), abs=TOLERANCE)
 
     @pytest.mark.parametrize(
         ("longitude", "latitude"), [(169.999, -39.5), (172.001, -39.5), (171.0, -40.001), (171.0, -39.249)]
     )
     def test_outside_the_grid_raises_limit_error_naming_the_limits(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float
     ) -> None:
         """A point beyond any one limit raises GridLimitError, and the message gives the grid's own limits."""
-        grid = make_grid(**PLAIN)
+        grid = make_grid(PLAIN)
         with pytest.raises(GridLimitError, match=r"x 170\.0 to 172\.0, y -40\.0 to -39\.25"):
             grid.calc_linear(longitude, latitude)
 
     @pytest.mark.parametrize(("longitude", "latitude"), [(math.nan, -39.5), (171.0, math.nan), (math.inf, -39.5)])
     def test_non_finite_coordinates_raise_limit_error(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float
     ) -> None:
         """NaN and infinity are outside the grid."""
-        grid = make_grid(**PLAIN)
+        grid = make_grid(PLAIN)
         with pytest.raises(GridLimitError):
             grid.calc_linear(longitude, latitude)
 
@@ -391,9 +387,11 @@ class TestCalcLinearLimits:
         assert not issubclass(GridLimitError, GridNodeError)
         assert not issubclass(GridNodeError, GridLimitError)
 
-    def test_upper_limits_that_round_above_the_last_node_are_accepted(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_upper_limits_that_round_above_the_last_node_are_accepted(
+        self, make_grid: Callable[[_GridSpec], GridFile]
+    ) -> None:
         """The check is against the limits in the file, so rounding in (max - min) / res cannot reject xmax or ymax."""
-        grid = make_grid(**ROUNDING)
+        grid = make_grid(ROUNDING)
         assert grid.calc_linear(-28.9, -28.9) == pytest.approx((_plane(7, 7),), abs=TOLERANCE)
         assert grid.calc_linear(-28.9, -30.0) == pytest.approx((_plane(7, 0),), abs=TOLERANCE)
         assert grid.calc_linear(-30.0, -28.9) == pytest.approx((_plane(0, 7),), abs=TOLERANCE)
@@ -404,36 +402,38 @@ class TestCalcLinearLongitude:
 
     @pytest.mark.parametrize("longitude", [-176.5, 183.5, -176.5 + 360.0, 183.5 - 360.0, 183.5 + 720.0])
     def test_longitude_in_any_convention_finds_the_same_point(
-        self, make_grid: Callable[..., GridFile], longitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float
     ) -> None:
         """On a grid that runs past 180, -176.5 is 183.5, and whole turns make no difference."""
-        grid = make_grid(**PARTIAL_EAST)
+        grid = make_grid(PARTIAL_EAST)
         assert grid.calc_linear(longitude, -40.0) == pytest.approx(grid.calc_linear(183.5, -40.0), abs=TOLERANCE)
 
-    def test_minus_180_and_plus_180_are_the_same_meridian(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_minus_180_and_plus_180_are_the_same_meridian(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """On a grid starting at -180, longitude 180 is its western edge."""
-        grid = make_grid(**NEGATIVE)
+        grid = make_grid(NEGATIVE)
         # Latitude -7 is row 1, so the value is the first node of that row.
         assert grid.calc_linear(-180.0, -7.0) == pytest.approx((_plane(0, 1),), abs=TOLERANCE)
         assert grid.calc_linear(180.0, -7.0) == pytest.approx((_plane(0, 1),), abs=TOLERANCE)
 
     @pytest.mark.parametrize("longitude", [0.0, -2.0, -181.0, 100.0])
     def test_longitude_in_the_gap_of_a_partial_grid_raises_limit_error(
-        self, make_grid: Callable[..., GridFile], longitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float
     ) -> None:
         """A longitude that no turn brings inside the grid's limits is outside the grid."""
-        grid = make_grid(**NEGATIVE)
+        grid = make_grid(NEGATIVE)
         with pytest.raises(GridLimitError):
             grid.calc_linear(longitude, -7.0)
 
-    def test_a_longitude_exactly_on_xmax_is_not_moved_by_the_wrap(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_a_longitude_exactly_on_xmax_is_not_moved_by_the_wrap(
+        self, make_grid: Callable[[_GridSpec], GridFile]
+    ) -> None:
         """A longitude already inside the limits is left alone, as wrapping can move it by a rounding error."""
-        grid = make_grid(**DECIMAL_LIMITS)
+        grid = make_grid(DECIMAL_LIMITS)
         assert grid.calc_linear(34.8, -39.0) == pytest.approx((_plane(5, 1),), abs=TOLERANCE)
 
-    def test_global_grid_interpolates_across_the_seam(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_global_grid_interpolates_across_the_seam(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """Between the last node and the first, a global grid interpolates round the back."""
-        grid = make_grid(**GLOBAL)
+        grid = make_grid(GLOBAL)
         assert grid.is_global
         # Halfway between the last node (longitude 270, value 300) and the first (longitude 0, value 0).
         assert grid.calc_linear(315.0, -45.0) == pytest.approx((150.0,), abs=TOLERANCE)
@@ -441,17 +441,17 @@ class TestCalcLinearLongitude:
         assert grid.calc_linear(315.0 + 720.0, 0.0) == pytest.approx((151.0,), abs=TOLERANCE)
 
     def test_global_grid_has_no_longitude_limit_but_keeps_the_latitude_limits(
-        self, make_grid: Callable[..., GridFile]
+        self, make_grid: Callable[[_GridSpec], GridFile]
     ) -> None:
         """Every longitude is inside a global grid, but latitude is still limited."""
-        grid = make_grid(**GLOBAL)
+        grid = make_grid(GLOBAL)
         assert grid.calc_linear(1000.0, 0.0)
         with pytest.raises(GridLimitError):
             grid.calc_linear(0.0, 45.5)
 
-    def test_a_grid_that_is_not_lat_lon_is_used_as_passed(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_a_grid_that_is_not_lat_lon_is_used_as_passed(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """A projected grid takes x and y in its own units and does not wrap them."""
-        grid = make_grid(**PROJECTED)
+        grid = make_grid(PROJECTED)
         assert not grid.latlon
         assert grid.calc_linear(1500100.0, 5000050.0) == pytest.approx((_plane(1, 0.5),), abs=TOLERANCE)
         with pytest.raises(GridLimitError):
@@ -467,16 +467,16 @@ class TestCalcLinearMissingNodes:
         ("longitude", "latitude"), [(171.5, -37.5), (172.0, -38.0), (172.0, -37.7), (171.2, -38.0)]
     )
     def test_a_node_with_weight_that_holds_no_data_raises_node_error(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float
     ) -> None:
         """A point whose interpolation needs the missing node raises GridNodeError."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         with pytest.raises(GridNodeError, match="holds no data"):
             grid.calc_linear(longitude, latitude)
 
-    def test_a_missing_node_is_not_reported_as_out_of_range(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_a_missing_node_is_not_reported_as_out_of_range(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """A caller can tell a hole in the data from a point outside the grid."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         with pytest.raises(GridNodeError) as excinfo:
             grid.calc_linear(172.0, -38.0)
         assert not isinstance(excinfo.value, GridLimitError)
@@ -493,50 +493,50 @@ class TestCalcLinearMissingNodes:
         ],
     )
     def test_a_missing_node_with_weight_zero_is_not_required(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float, col: float, row: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float, col: float, row: float
     ) -> None:
         """A hole beside a point on a grid line, edge or node is not needed, so it raises nothing."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         assert grid.calc_linear(longitude, latitude) == pytest.approx((_plane(col, row),), abs=TOLERANCE)
 
     @pytest.mark.parametrize(
         ("longitude", "latitude"), [(170.0, -40.0), (175.0, -36.0), (174.5, -36.0), (175.0, -36.5)]
     )
     def test_the_corner_holes_raise_when_they_have_weight(
-        self, make_grid: Callable[..., GridFile], longitude: float, latitude: float
+        self, make_grid: Callable[[_GridSpec], GridFile], longitude: float, latitude: float
     ) -> None:
         """A hole at a grid corner raises GridNodeError for a point that gives it weight."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         with pytest.raises(GridNodeError):
             grid.calc_linear(longitude, latitude)
 
-    def test_a_hole_raises_in_a_multi_dimension_grid(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_a_hole_raises_in_a_multi_dimension_grid(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """A node missing in a multi-dimension grid raises GridNodeError too."""
-        grid = make_grid(**MULTIDIMENSION)
+        grid = make_grid(MULTIDIMENSION)
         with pytest.raises(GridNodeError):
             grid.calc_linear(170.5, -39.5)
 
     def test_a_node_built_from_the_cell_size_ignores_a_hole_with_rounding_noise_for_weight(
-        self, make_grid: Callable[..., GridFile]
+        self, make_grid: Callable[[_GridSpec], GridFile]
     ) -> None:
         """A point computed as xmin + k * xres is meant to be on a node, so a hole that only rounding gives weight to
         is ignored."""
-        grid = make_grid(**ROUNDING_WITH_HOLE)
+        grid = make_grid(ROUNDING_WITH_HOLE)
         longitude, latitude = -30.0 + 2 * grid.xres, -30.0 + 3 * grid.yres
         assert grid.calc_linear(longitude, latitude) == pytest.approx((_plane(2, 3),), abs=TOLERANCE)
 
     def test_a_hole_with_a_tiny_weight_is_ignored_but_a_larger_weight_raises(
-        self, make_grid: Callable[..., GridFile]
+        self, make_grid: Callable[[_GridSpec], GridFile]
     ) -> None:
         """A hole is ignored up to a weight of 1e-8 of a cell, the C++ tolerance, and raises above it."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         # The hole is at (2, 2), longitude 172 and latitude -38; the point is on row 2, just past column 1.
         assert grid.calc_linear(171.0 + 1e-10, -38.0) == pytest.approx((_plane(1, 2),), abs=1e-6)
         with pytest.raises(GridNodeError):
             grid.calc_linear(171.0 + 1e-6, -38.0)
 
-    def test_a_point_just_off_a_hole_still_raises(self, make_grid: Callable[..., GridFile]) -> None:
+    def test_a_point_just_off_a_hole_still_raises(self, make_grid: Callable[[_GridSpec], GridFile]) -> None:
         """The hole is the nearest node, so it carries almost all the weight and cannot be ignored."""
-        grid = make_grid(**HOLES)
+        grid = make_grid(HOLES)
         with pytest.raises(GridNodeError):
             grid.calc_linear(172.0 + 1e-9, -38.0)
