@@ -382,7 +382,7 @@ void wxLayerKey::OnLeftClick(wxGridEvent& event) {
             if (colourChanged) {
                 sym.SetColourId(colourId);
                 const wxGridCellCoords cell(row, event.GetCol());
-                RefreshRect(BlockToDeviceRect(cell, cell));
+                wxWindow::RefreshRect(BlockToDeviceRect(cell, cell));
                 FireSymbologyChangedEvent();
             }
         }
@@ -411,12 +411,12 @@ void wxLayerKey::OnLeftClick(wxGridEvent& event) {
             const int bottomRow = range.collapsed ? masterRow : LayerIndexToRow(range.lastChild);
             const wxGridCellCoords topLeft(masterRow, event.GetCol());
             const wxGridCellCoords bottomRight(bottomRow, event.GetCol());
-            RefreshRect(BlockToDeviceRect(topLeft, bottomRight));
+            wxWindow::RefreshRect(BlockToDeviceRect(topLeft, bottomRight));
             FireSymbologyChangedEvent();
         } else if (sym.HasStatus()) {
             sym.SetStatus(!sym.Status());
             const wxGridCellCoords cell(row, event.GetCol());
-            RefreshRect(BlockToDeviceRect(cell, cell));
+            wxWindow::RefreshRect(BlockToDeviceRect(cell, cell));
             // Any time a single child row is clicked, the master control that owns
             // it turns indeterminate to show its children no longer agree, no
             // matter which way that child was toggled or what state the master was
@@ -427,7 +427,7 @@ void wxLayerKey::OnLeftClick(wxGridEvent& event) {
                 symbologyKey->GetLayer(masterLayerIndex).SetMixedRowStatus(true);
                 const int masterRow = LayerIndexToRow(masterLayerIndex);
                 const wxGridCellCoords masterCell(masterRow, event.GetCol());
-                RefreshRect(BlockToDeviceRect(masterCell, masterCell));
+                wxWindow::RefreshRect(BlockToDeviceRect(masterCell, masterCell));
             }
             FireSymbologyChangedEvent();
         }
